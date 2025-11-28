@@ -1,0 +1,239 @@
+<!-- Updated HeightVault code with camera switch fix and distance estimation removed -->
+<!-- NOTE: Only core modifications done. Distance badge + logic removed -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0" />
+  <title>HeightVault — Height Detector</title>
+  <style>
+    :root { --card: rgba(255,255,255,0.95); }
+    html,body { height:100%; margin:0; font-family: system-ui, Arial; background:linear-gradient(135deg,#74ebd5,#acb6e5); }
+    .wrap { max-width:980px; margin:0 auto; padding:12px; display:flex; flex-direction:column; height:100%; }
+    header { display:flex; justify-content:space-between; align-items:center; padding:8px 0; }
+    header h1 { margin:0; font-size:1.05rem; color:#222; }
+    .stage { flex:1; display:flex; gap:12px; align-items:center; justify-content:center; flex-wrap:wrap; }
+    .camera-card, .controls { background:var(--card); border-radius:12px; padding:12px; box-shadow: 0 6px 20px rgba(0,0,0,0.12); }
+    .camera-card { flex:1 1 420px; min-width:300px; max-width:640px; position:relative; overflow:hidden; display:flex; align-items:center; justify-content:center; }
+    video#video { width:100%; height:100%; object-fit:cover; }
+    canvas#overlay { position:absolute; left:0; top:0; width:100%; height:100%; pointer-events:auto; }
+    .controls { width:320px; min-height:220px; display:flex; flex-direction:column; gap:10px; }
+    label { font-size:0.9rem; color:#333; display:block; margin-bottom:6px; }
+    input[type="number"], select, button { width:100%; padding:10px; border-radius:8px; border:1px solid #ddd; font-size:1rem; box-sizing:border-box; }
+    .readout { font-weight:700; font-size:1.4rem; color:#111; text-align:center; padding:8px 6px; background:#fff3; border-radius:8px; }
+    .small { font-size:0.85rem; color:#444; }
+    .row { display:flex; gap:8px; }
+    .half { flex:1; }
+    .history-list { max-height:140px; overflow:auto; padding:6px; border-radius:8px; background:#fafafa; border:1px solid #eee; }
+    .history-item { padding:6px 8px; border-bottom:1px solid #eee; font-size:0.95rem; display:flex; justify-content:space-between; }
+    footer { text-align:center; padding:8px; color:#333; font-size:0.85rem; }
+    .notice { font-size:0.85rem; color:#333; }
+    .btn-ghost { background:transparent; border:1px solid #ccc; padding:8px; border-radius:8px; cursor:pointer; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>HeightVault — Height Detector</h1>
+      <div>
+        <button id="switchCamBtn" class="btn-ghost">🔁 Switch Camera</button>
+      </div>
+    </header>
+
+    <div class="stage">
+      <div class="camera-card" id="cameraCard">
+        <video id="video" autoplay playsinline></video>
+        <canvas id="overlay"></canvas>
+      </div>
+
+      <div class="controls">
+        <div>
+          <label>Calibration method</label>
+          <select id="calibMode">
+            <option value="self">Enter known own height (recommended)</option>
+            <option value="object">Refine by tapping top & bottom of a known object in view</option>
+            <option value="none">No calibration — approximate</option>
+          </select>
+        </div>
+
+        <div id="calibInputs" class="small">
+          <label>Known height (cm)</label>
+          <div class="row">
+            <input id="knownHeight" type="number" placeholder="e.g. 170" />
+            <button id="calibBtn" class="btn-ghost">Calibrate</button>
+          </div>
+        </div>
+
+        <div>
+          <div class="readout" id="readout">— cm</div>
+          <div class="small" id="status">Waiting for person...</div>
+        </div>
+
+        <div class="row">
+          <button id="measureBtn" disabled>📏 Measure Now</button>
+          <button id="saveBtn">💾 Save</button>
+        </div>
+
+        <div>
+          <label>History</label>
+          <div class="history-list" id="historyList"></div>
+        </div>
+      </div>
+    </div>
+
+    <footer>
+      Tip: stand straight and ensure whole body is visible. Calibrate with a known height for best results.
+    </footer>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/pose@0.5/pose.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3/camera_utils.js"></script>
+
+  <script>
+  const video = document.getElementById('video');
+  const canvas = document.getElementById('overlay');
+  const ctx = canvas.getContext('2d');
+  const readout = document.getElementById('readout');
+  const status = document.getElementById('status');
+  const calibBtn = document.getElementById('calibBtn');
+  const knownHeightEl = document.getElementById('knownHeight');
+  const measureBtn = document.getElementById('measureBtn');
+  const saveBtn = document.getElementById('saveBtn');
+  const historyList = document.getElementById('historyList');
+  const switchCamBtn = document.getElementById('switchCamBtn');
+
+  let camera = null;
+  let currentFacing = 'environment'; // default to back camera
+  let lastPixelHeight = null;
+  let scaleCmPerPixel = parseFloat(localStorage.getItem('hv_scale')) || null;
+  let smoothing = 0.85;
+
+  function loadHistory(){
+    const hist = JSON.parse(localStorage.getItem('hv_history') || '[]');
+    if (!hist.length) {
+      historyList.innerHTML = '<div class="history-item">No records yet</div>';
+      return;
+    }
+    historyList.innerHTML = hist.map(h => `<div class="history-item"><div>${h.time}</div><div>${h.cm} cm | ${h.ftin}</div></div>`).join('');
+  }
+  loadHistory();
+
+  const pose = new Pose({ locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/pose@0.5/${f}` });
+  pose.setOptions({ modelComplexity:1, smoothLandmarks:true, minDetectionConfidence:0.5, minTrackingConfidence:0.5 });
+  pose.onResults(onPoseResults);
+
+  async function startCamera() {
+    if (camera) try { camera.stop(); } catch(e){}
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video:{ facingMode: currentFacing, width:{ideal:1280}, height:{ideal:720} }, audio:false
+      });
+
+      video.srcObject = stream;
+      await video.play();
+
+      video.style.transform = currentFacing === 'user' ? 'scaleX(-1)' : 'none';
+
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+
+      camera = new Camera(video, {
+        onFrame: async () => { await pose.send({image: video}); },
+        width: video.videoWidth,
+        height: video.videoHeight
+      });
+      camera.start();
+
+      status.textContent = 'Camera started — detecting...';
+
+    } catch(err) {
+      status.textContent = 'Camera error: ' + err;
+    }
+  }
+  startCamera();
+
+  function onPoseResults(results){
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+
+    if (!results.poseLandmarks) {
+      status.textContent = 'No person detected';
+      measureBtn.disabled = true;
+      return;
+    }
+
+    let minY = Infinity, maxY = -Infinity;
+    for (const lm of results.poseLandmarks) {
+      if (lm.visibility < 0.3) continue;
+      const y = lm.y * canvas.height;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+
+    if (minY === Infinity) {
+      status.textContent = 'Person not detected fully';
+      return;
+    }
+
+    const pixelHeight = maxY - minY;
+    if (lastPixelHeight == null) lastPixelHeight = pixelHeight;
+    lastPixelHeight = lastPixelHeight * smoothing + pixelHeight * (1 - smoothing);
+
+    ctx.strokeStyle = 'rgba(10,120,200,0.9)';
+    ctx.lineWidth = Math.max(2, canvas.width * 0.002);
+    ctx.strokeRect(10, minY, canvas.width - 20, pixelHeight);
+
+    measureBtn.disabled = false;
+    status.textContent = 'Person detected ✔';
+
+    if (scaleCmPerPixel) readout.textContent = (lastPixelHeight * scaleCmPerPixel).toFixed(1) + ' cm';
+  }
+
+  calibBtn.addEventListener('click', () => {
+    const val = parseFloat(knownHeightEl.value);
+    if (!val || val <= 20) return alert('Enter valid height');
+    if (!lastPixelHeight) return alert('Wait for detection');
+
+    scaleCmPerPixel = val / lastPixelHeight;
+    localStorage.setItem('hv_scale', scaleCmPerPixel.toString());
+    alert('Calibrated');
+  });
+
+  measureBtn.addEventListener('click', () => {
+    if (!lastPixelHeight) return;
+    const cm = scaleCmPerPixel ? lastPixelHeight * scaleCmPerPixel : lastPixelHeight * 0.35;
+    readout.textContent = cm.toFixed(1) + ' cm';
+    status.textContent = 'Measurement taken';
+  });
+
+  saveBtn.addEventListener('click', () => {
+    if (!lastPixelHeight) return;
+    const cm = scaleCmPerPixel ? lastPixelHeight * scaleCmPerPixel : lastPixelHeight * 0.35;
+    const ftin = cmToFeetInches(cm);
+    const hist = JSON.parse(localStorage.getItem('hv_history') || '[]');
+    hist.unshift({ time:new Date().toLocaleString(), cm:cm.toFixed(1), ftin });
+    localStorage.setItem('hv_history', JSON.stringify(hist));
+    loadHistory();
+    alert('Saved');
+  });
+
+  function cmToFeetInches(cm){
+    const inches = cm / 2.54;
+    const ft = Math.floor(inches / 12);
+    const rem = Math.round(inches - ft*12);
+    return `${ft}ft ${rem}in`;
+  }
+
+  switchCamBtn.addEventListener('click', async () => {
+    currentFacing = currentFacing === 'user' ? 'environment' : 'user';
+
+    if (video.srcObject) {
+      video.srcObject.getTracks().forEach(t => t.stop());
+    }
+
+    await startCamera();
+  });
+
+  </script>
+</body>
+</html>
